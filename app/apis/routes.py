@@ -1,8 +1,24 @@
 from fastapi import APIRouter, HTTPException, status, Depends, UploadFile, File, Form
 from sqlalchemy.orm import Session
-from typing import Optional
-from app.models.schemas import UserProfile, RoadmapResponse
+from typing import List, Optional
+from app.models.schemas import (
+    UserProfile,
+    RoadmapResponse,
+    ChatMessageRequest,
+    ChatMessageResponse,
+    ChatHistoryMessage,
+    ResourceClickRequest,
+    ResourceClickResponse,
+    SessionProgressResponse,
+)
 from app.services.agent_service import AgentWorkflow
+from app.services.chat_service import (
+    LearningAssistantService,
+    get_clicked_resources_map,
+    record_resource_click,
+    resolve_module_progress_map,
+    upsert_module_progress,
+)
 from app.services.document_parser_service import extract_resume_text, extract_jd_text_from_file
 from app.services.job_fetcher_service import fetch_job_description
 from app.db.session import get_session
@@ -134,34 +150,140 @@ def start_session(profile: UserProfile, db: Session = Depends(get_session)):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/sessions/{session_id}/messages", status_code=status.HTTP_201_CREATED)
-def post_session_message(session_id: int, message: dict, db: Session = Depends(get_session)):
-    """Post a message in a session; message should include 'sender' and 'text'."""
+@router.post(
+    "/sessions/{session_id}/messages",
+    response_model=ChatMessageResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def post_session_message(
+    session_id: int,
+    message: ChatMessageRequest,
+    db: Session = Depends(get_session),
+):
+    """Persist user message, query database + reason with Gemini, and return assistant reply."""
     try:
-        # store message in agent logs table or a new session_messages table (simpler: AgentLog)
-        # We'll attach the message as an AgentLog with agent_name=sender and action=text
-        sender = message.get("sender", "user")
-        text = message.get("text", "")
-        log = db_models.AgentLog(roadmap_id=session_id, agent_name=sender, action=text, timestamp=datetime.datetime.utcnow().isoformat())
-        db.add(log)
-        db.commit()
-        db.refresh(log)
-        return {"message_id": log.id}
+        assistant = LearningAssistantService(db=db)
+        result = assistant.respond(
+            session_id=session_id,
+            user_text=message.text,
+            selected_module_id=message.selected_module_id,
+        )
+        return ChatMessageResponse(**result)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Chatbot error: {str(e)}")
+
+
+@router.get(
+    "/sessions/{session_id}/messages",
+    response_model=List[ChatHistoryMessage],
+    status_code=status.HTTP_200_OK,
+)
+def get_session_messages(session_id: int, db: Session = Depends(get_session)):
+    """Fetch persisted user/assistant chat messages for a session."""
+    try:
+        assistant = LearningAssistantService(db=db)
+        return assistant.get_chat_history(session_id=session_id)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post(
+    "/chat",
+    response_model=ChatMessageResponse,
+    status_code=status.HTTP_200_OK,
+)
+def chat_with_assistant(
+    message: ChatMessageRequest,
+    db: Session = Depends(get_session),
+):
+    """Session-optional chat endpoint that falls back to the latest roadmap in the database."""
+    try:
+        assistant = LearningAssistantService(db=db)
+        result = assistant.respond(
+            session_id=message.session_id,
+            user_text=message.text,
+            selected_module_id=message.selected_module_id,
+        )
+        return ChatMessageResponse(**result)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Chatbot error: {str(e)}")
+
+
+@router.get(
+    "/sessions/{session_id}/progress",
+    response_model=SessionProgressResponse,
+    status_code=status.HTTP_200_OK,
+)
+def get_session_progress(session_id: int, db: Session = Depends(get_session)):
+    """Fetch persisted module progress statuses and clicked resource URLs for a session."""
+    try:
+        modules = (
+            db.query(db_models.Module)
+            .filter(db_models.Module.roadmap_id == session_id)
+            .order_by(db_models.Module.module_index.asc())
+            .all()
+        )
+        progress_map = resolve_module_progress_map(db, session_id, modules)
+        clicked_map = get_clicked_resources_map(db, session_id)
+        return SessionProgressResponse(
+            roadmap_id=session_id,
+            module_progress=progress_map,
+            clicked_resources=clicked_map,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post(
+    "/sessions/{session_id}/resource-click",
+    response_model=ResourceClickResponse,
+    status_code=status.HTTP_200_OK,
+)
+def track_resource_click(
+    session_id: int,
+    body: ResourceClickRequest,
+    db: Session = Depends(get_session),
+):
+    """Record a resource link click and automatically advance module status in the database."""
+    try:
+        result = record_resource_click(
+            db=db,
+            roadmap_id=session_id,
+            module_identifier=body.module_id,
+            resource_url=body.resource_url,
+            resource_title=body.resource_title,
+            total_resources=body.total_resources,
+        )
+        return ResourceClickResponse(**result)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post("/sessions/{session_id}/progress", status_code=status.HTTP_201_CREATED)
 def mark_module_progress(session_id: int, body: dict, db: Session = Depends(get_session)):
-    """Mark a module as completed for a session. Body: {"module_id": int, "status": "completed"} """
+    """Upsert a module's progress status for a session. Body: {"module_id": int, "status": "completed"}"""
     try:
         module_id = body.get("module_id")
+        if module_id is None:
+            raise HTTPException(status_code=400, detail="module_id is required")
         status_val = body.get("status", "completed")
-        prog = db_models.ModuleProgress(roadmap_id=session_id, module_id=module_id, status=status_val, completed_at=datetime.datetime.now(datetime.timezone.utc))
-        db.add(prog)
-        db.commit()
-        db.refresh(prog)
-        return {"progress_id": prog.id}
+        prog, resolved_index = upsert_module_progress(
+            db=db,
+            roadmap_id=session_id,
+            module_identifier=int(module_id),
+            status_val=status_val,
+        )
+        return {"progress_id": prog.id, "module_index": resolved_index, "status": prog.status}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -181,12 +303,17 @@ def regenerate_roadmap(session_id: int, db: Session = Depends(get_session)):
         if not roadmap:
             raise HTTPException(status_code=404, detail="Session/Roadmap not found")
 
-        # collect completed module ids (shared by both flows)
-        completed = db.query(db_models.ModuleProgress).filter(
-            db_models.ModuleProgress.roadmap_id == session_id,
-            db_models.ModuleProgress.status == 'completed'
-        ).all()
-        completed_module_ids = [c.module_id for c in completed]
+        # collect completed module indices using resolved latest status per module
+        existing_modules = (
+            db.query(db_models.Module)
+            .filter(db_models.Module.roadmap_id == session_id)
+            .order_by(db_models.Module.module_index.asc())
+            .all()
+        )
+        progress_map = resolve_module_progress_map(db, session_id, existing_modules)
+        completed_module_ids = [
+            mod_idx for mod_idx, st in progress_map.items() if st == "completed"
+        ]
 
         workflow = AgentWorkflow(db_session=db)
 

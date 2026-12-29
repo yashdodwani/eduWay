@@ -80,3 +80,13 @@ class ModuleProgress(SQLModel, table=True):
     completed_at: Optional[datetime] = None
 
     roadmap: Optional[Roadmap] = Relationship(back_populates="progress")
+
+
+class ResourceClick(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    roadmap_id: int = Field(foreign_key="roadmap.id")
+    module_id: int = Field(foreign_key="module.id")
+    module_index: int
+    resource_url: str
+    resource_title: str = ""
+    clicked_at: datetime = Field(default_factory=_utcnow)

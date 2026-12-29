@@ -78,3 +78,53 @@ class RoadmapResponse(BaseModel):
     agent_logs: List[AgentLog]
     gap_analysis: Optional[GapAnalysis] = None  # populated only for resume/JD-driven roadmaps
     roadmap_id: Optional[int] = None            # populated when saved to DB
+
+
+# --- Chatbot Models ---
+
+class ChatMessageRequest(BaseModel):
+    sender: str = "user"
+    text: str
+    selected_module_id: Optional[int] = None
+    session_id: Optional[int] = None
+
+
+class ChatMessageResponse(BaseModel):
+    message_id: Optional[int] = None
+    assistant_message_id: Optional[int] = None
+    roadmap_id: Optional[int] = None
+    reply: str
+    timestamp: str
+    updated_progress: Optional[Dict[int, str]] = None
+
+
+class ChatHistoryMessage(BaseModel):
+    id: str
+    sender: Literal["user", "assistant"]
+    text: str
+    timestamp: Optional[str] = None
+
+
+# --- Resource Click & Progress Models ---
+
+class ResourceClickRequest(BaseModel):
+    module_id: int
+    resource_url: str
+    resource_title: str = ""
+    total_resources: Optional[int] = None
+
+
+class ResourceClickResponse(BaseModel):
+    roadmap_id: int
+    module_index: int
+    status: Literal["not_started", "in_progress", "completed"]
+    status_changed: bool
+    clicked_count: int
+    total_resources: int
+    clicked_urls: List[str]
+
+
+class SessionProgressResponse(BaseModel):
+    roadmap_id: int
+    module_progress: Dict[int, str]
+    clicked_resources: Dict[int, List[str]]

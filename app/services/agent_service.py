@@ -54,6 +54,7 @@ class AgentWorkflow:
         self.logs = []
         self.db = db_session
         self._current_roadmap_id: Optional[int] = None
+        self._nvidia_failed = False
 
         # Initialize YouTube search service (try YouTube API first, fallback to Serper)
         self.youtube_service = None
@@ -89,7 +90,8 @@ class AgentWorkflow:
             _openai_client = OpenAI(
                 base_url=NVIDIA_BASE_URL,
                 api_key=NVIDIA_API_KEY,
-                timeout=180.0
+                timeout=30.0,
+                max_retries=0,
             )
             logger.info("NVIDIA NIM client initialized successfully")
         except Exception as e:
@@ -121,39 +123,40 @@ class AgentWorkflow:
             # prefix. The old value caused every fallback call to throw
             # InvalidArgument immediately, meaning NVIDIA timeouts had no
             # working fallback at all.
-            _genai_model = _genai.GenerativeModel("gemini-2.5-flash-lite")
+            _genai_model = _genai.GenerativeModel("gemini-3.5-flash-lite")
             logger.info("Gemini client initialized successfully")
         except Exception as e:
             logger.exception("Failed to initialize Gemini client")
             raise RuntimeError(f"Failed to initialize Gemini client: {e}")
 
     def _call_model(self, prompt: str, max_tokens: int = 4096):
-        """Try NVIDIA NIM first; on auth/quota/404 errors fall back to Gemini.
+        """Try NVIDIA NIM first; fall back to Gemini if NVIDIA is unavailable.
 
-        max_tokens is now configurable per-call so steps that need to echo
-        back large payloads can request more headroom instead of silently
-        truncating at the old hardcoded 4096 limit.
-
-        Also logs wall-clock time for each attempt so slow steps are
-        visible in the server log instead of having to guess where time
-        went.
+        NVIDIA is attempted only once per workflow. This avoids repeating a
+        long timeout when its endpoint is unavailable during a multi-step run.
         """
         # --- NVIDIA attempt ---
-        t0 = time.time()
-        try:
-            self._ensure_client()
-            resp = _openai_client.chat.completions.create(
-                model=NVIDIA_MODEL,
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=max_tokens,
-                temperature=0.7,
-                top_p=0.9,
-            )
-            logger.info(f"[TIMING] NVIDIA call took {time.time() - t0:.1f}s")
-            return resp
-        except Exception as e:
-            msg = str(e)
-            logger.warning(f"[TIMING] NVIDIA call failed after {time.time() - t0:.1f}s, falling back to Gemini: {msg}")
+        if not self._nvidia_failed:
+            t0 = time.time()
+            try:
+                self._ensure_client()
+                resp = _openai_client.chat.completions.create(
+                    model=NVIDIA_MODEL,
+                    messages=[{"role": "user", "content": prompt}],
+                    max_tokens=max_tokens,
+                    temperature=0.7,
+                    top_p=0.9,
+                )
+                logger.info(f"[TIMING] NVIDIA call took {time.time() - t0:.1f}s")
+                return resp
+            except Exception as e:
+                self._nvidia_failed = True
+                logger.warning(
+                    f"[TIMING] NVIDIA call failed after {time.time() - t0:.1f}s; "
+                    f"using Gemini for the rest of this workflow: {e}"
+                )
+        else:
+            logger.info("Skipping NVIDIA for the rest of this workflow after its earlier failure")
 
         # --- Gemini fallback ---
         t1 = time.time()
@@ -162,14 +165,33 @@ class AgentWorkflow:
             from google.generativeai.types import GenerationConfig
             resp = _genai_model.generate_content(
                 prompt,
-                generation_config=GenerationConfig(max_output_tokens=max_tokens),
-                request_options={"timeout": 120},
+                generation_config=GenerationConfig(
+                    max_output_tokens=max_tokens,
+                    response_mime_type="application/json",
+                    temperature=0.2,
+                ),
+                request_options={"timeout": 60},
             )
             logger.info(f"[TIMING] Gemini fallback call took {time.time() - t1:.1f}s")
             return resp
         except Exception as e:
             logger.exception(f"Gemini fallback also failed after {time.time() - t1:.1f}s")
             raise RuntimeError(f"Both NVIDIA and Gemini failed: {e}")
+
+    @staticmethod
+    def _extract_text(response):
+        """Extract generated text from either OpenAI-compatible or Gemini responses."""
+        choices = getattr(response, "choices", None)
+        if choices:
+            content = getattr(choices[0].message, "content", None)
+            if isinstance(content, str) and content.strip():
+                return content
+
+        text = getattr(response, "text", None)
+        if isinstance(text, str) and text.strip():
+            return text
+
+        raise ValueError("Model response did not contain generated text")
 
     def _log(self, agent: str, action: str):
         timestamp = datetime.datetime.now().strftime("%H:%M:%S")
@@ -393,20 +415,13 @@ class AgentWorkflow:
         if completed_module_ids:
             progress_note = f"\n\nNOTE: The learner has completed modules with ids: {completed_module_ids}. When creating the updated path, skip or adapt content for those completed modules."
 
-        def _extract_text(response):
-            """Extract text from OpenAI-compatible response."""
-            try:
-                return response.choices[0].message.content
-            except Exception:
-                return str(response)
-
         pipeline_start = time.time()
 
         # --- STEP 1: MARKET ANALYST AGENT ---
         step_t0 = time.time()
         self._log("Market Analyst", f"Scanning job boards for '{profile.target_role}'...")
         market_response = self._call_model(MARKET_ANALYST_PROMPT.format(target_role=profile.target_role))
-        market_data = self._clean_json(_extract_text(market_response))
+        market_data = self._clean_json(self._extract_text(market_response))
         self._log("Market Analyst", f"Identified {len(market_data)} critical skills.")
         logger.info(f"[TIMING] Market Analyst step total: {time.time() - step_t0:.1f}s")
 
@@ -419,7 +434,7 @@ class AgentWorkflow:
             market_trends=json.dumps(market_data)
         ) + progress_note
         architect_response = self._call_model(architect_prompt)
-        structure_data = self._clean_json(_extract_text(architect_response))
+        structure_data = self._clean_json(self._extract_text(architect_response))
         structure_data = self._validate_module_list(structure_data, "Architect")
         self._log("Architect", f"Created {len(structure_data)} modules.")
         logger.info(f"[TIMING] Architect step total: {time.time() - step_t0:.1f}s")
@@ -451,7 +466,7 @@ class AgentWorkflow:
         # bare Architect structure (which has NO resources field at all).
         # That's the direct cause of modules showing 0 resources.
         curator_response = self._call_model(curator_prompt, max_tokens=8192)
-        curated_data = self._clean_json(_extract_text(curator_response))
+        curated_data = self._clean_json(self._extract_text(curator_response))
         curated_data = self._validate_module_list(curated_data, "Curator")
 
         # Fallback to architect structure if curator output is empty or length mismatch
@@ -491,7 +506,7 @@ class AgentWorkflow:
             f"any module."
         )
         critic_response = self._call_model(critic_prompt, max_tokens=4096)
-        critic_modules = self._clean_json(_extract_text(critic_response))
+        critic_modules = self._clean_json(self._extract_text(critic_response))
         critic_modules = self._validate_module_list(critic_modules, "Critic")
 
         if not isinstance(critic_modules, list) or len(critic_modules) != len(curated_data):
@@ -620,12 +635,6 @@ class AgentWorkflow:
                 f"{completed_module_ids}. Skip or adapt content for those."
             )
 
-        def _extract_text(response):
-            try:
-                return response.choices[0].message.content
-            except Exception:
-                return str(response)
-
         pipeline_start = time.time()
 
         # --- STEP 0: GAP ANALYST AGENT ---
@@ -636,8 +645,8 @@ class AgentWorkflow:
             target_role=target_role,
             jd_text=jd_text,
         )
-        gap_response = self._call_model(gap_prompt, max_tokens=4096)
-        gap_data = self._clean_json(_extract_text(gap_response))
+        gap_response = self._call_model(gap_prompt, max_tokens=8192)
+        gap_data = self._clean_json(self._extract_text(gap_response))
         if not isinstance(gap_data, dict):
             gap_data = {}
         gap_data.setdefault("matched_skills", [])
@@ -662,8 +671,8 @@ class AgentWorkflow:
             matched_skills=json.dumps(gap_analysis.matched_skills),
             gaps=json.dumps([g.dict() for g in gap_analysis.gaps]),
         ) + progress_note
-        architect_response = self._call_model(architect_prompt)
-        structure_data = self._clean_json(_extract_text(architect_response))
+        architect_response = self._call_model(architect_prompt, max_tokens=8192)
+        structure_data = self._clean_json(self._extract_text(architect_response))
         structure_data = self._validate_module_list(structure_data, "Architect")
         self._log("Architect", f"Created {len(structure_data)} modules.")
         logger.info(f"[TIMING] Architect step total: {time.time() - step_t0:.1f}s")
@@ -681,7 +690,7 @@ class AgentWorkflow:
             f"listed in the input. Do not omit, merge, or drop any module."
         )
         curator_response = self._call_model(curator_prompt, max_tokens=8192)
-        curated_data = self._clean_json(_extract_text(curator_response))
+        curated_data = self._clean_json(self._extract_text(curator_response))
         curated_data = self._validate_module_list(curated_data, "Curator")
 
         if not curated_data or len(curated_data) != len(structure_data):
@@ -712,7 +721,7 @@ class AgentWorkflow:
             f"any module."
         )
         critic_response = self._call_model(critic_prompt, max_tokens=4096)
-        critic_modules = self._clean_json(_extract_text(critic_response))
+        critic_modules = self._clean_json(self._extract_text(critic_response))
         critic_modules = self._validate_module_list(critic_modules, "Critic")
 
         if not isinstance(critic_modules, list) or len(critic_modules) != len(curated_data):
@@ -976,7 +985,7 @@ class AgentWorkflow:
             candidate = self._extract_json_substring(text_response)
 
         if not candidate:
-            print("Failed to parse JSON: no JSON-like substring found in response")
+            logger.warning("Failed to parse model response: no JSON-like substring found")
             return []
 
         try:
@@ -996,5 +1005,5 @@ class AgentWorkflow:
                     return []
                 except json.JSONDecodeError:
                     pass
-            print(f"Failed to parse JSON: {candidate[:300]}")
+            logger.warning("Failed to parse model JSON response: %s", e)
             return []
