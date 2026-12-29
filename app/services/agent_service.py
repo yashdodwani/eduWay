@@ -2,10 +2,19 @@ import os
 import json
 import datetime
 import re
+import time
 from dotenv import load_dotenv
 from typing import Optional, List
-from app.models.schemas import UserProfile, RoadmapResponse, AgentLog as AgentLogSchema
-from app.utils.prompts import MARKET_ANALYST_PROMPT, ARCHITECT_PROMPT, CURATOR_PROMPT, CRITIC_PROMPT
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from app.models.schemas import UserProfile, RoadmapResponse, AgentLog as AgentLogSchema, GapAnalysis
+from app.utils.prompts import (
+    MARKET_ANALYST_PROMPT,
+    ARCHITECT_PROMPT,
+    CURATOR_PROMPT,
+    CRITIC_PROMPT,
+    GAP_ANALYST_PROMPT,
+    ARCHITECT_FROM_GAP_PROMPT,
+)
 import logging
 
 # Import the YouTube search service
@@ -45,6 +54,7 @@ class AgentWorkflow:
         self.logs = []
         self.db = db_session
         self._current_roadmap_id: Optional[int] = None
+        self._nvidia_failed = False
 
         # Initialize YouTube search service (try YouTube API first, fallback to Serper)
         self.youtube_service = None
@@ -80,7 +90,8 @@ class AgentWorkflow:
             _openai_client = OpenAI(
                 base_url=NVIDIA_BASE_URL,
                 api_key=NVIDIA_API_KEY,
-                timeout=120.0
+                timeout=30.0,
+                max_retries=0,
             )
             logger.info("NVIDIA NIM client initialized successfully")
         except Exception as e:
@@ -107,42 +118,80 @@ class AgentWorkflow:
             import google.generativeai as genai
             _genai = genai
             _genai.configure(api_key=GEMINI_API_KEY)
-            _genai_model = _genai.GenerativeModel("google/gemini-2.5-flash-lite")
+            # NOTE: the google-generativeai SDK wants a bare model name (or
+            # "models/<name>"), NOT an OpenRouter-style "google/<name>"
+            # prefix. The old value caused every fallback call to throw
+            # InvalidArgument immediately, meaning NVIDIA timeouts had no
+            # working fallback at all.
+            _genai_model = _genai.GenerativeModel("gemini-3.5-flash-lite")
             logger.info("Gemini client initialized successfully")
         except Exception as e:
             logger.exception("Failed to initialize Gemini client")
             raise RuntimeError(f"Failed to initialize Gemini client: {e}")
 
-    def _call_model(self, prompt: str):
-        """Try NVIDIA NIM first; on auth/quota/404 errors fall back to Gemini."""
+    def _call_model(self, prompt: str, max_tokens: int = 4096):
+        """Try NVIDIA NIM first; fall back to Gemini if NVIDIA is unavailable.
+
+        NVIDIA is attempted only once per workflow. This avoids repeating a
+        long timeout when its endpoint is unavailable during a multi-step run.
+        """
         # --- NVIDIA attempt ---
-        try:
-            self._ensure_client()
-            resp = _openai_client.chat.completions.create(
-                model=NVIDIA_MODEL,
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=4096,
-                temperature=0.7,
-                top_p=0.9,
-            )
-            return resp
-        except Exception as e:
-            msg = str(e)
-            logger.warning(f"NVIDIA NIM call failed, falling back to Gemini: {msg}")
+        if not self._nvidia_failed:
+            t0 = time.time()
+            try:
+                self._ensure_client()
+                resp = _openai_client.chat.completions.create(
+                    model=NVIDIA_MODEL,
+                    messages=[{"role": "user", "content": prompt}],
+                    max_tokens=max_tokens,
+                    temperature=0.7,
+                    top_p=0.9,
+                )
+                logger.info(f"[TIMING] NVIDIA call took {time.time() - t0:.1f}s")
+                return resp
+            except Exception as e:
+                self._nvidia_failed = True
+                logger.warning(
+                    f"[TIMING] NVIDIA call failed after {time.time() - t0:.1f}s; "
+                    f"using Gemini for the rest of this workflow: {e}"
+                )
+        else:
+            logger.info("Skipping NVIDIA for the rest of this workflow after its earlier failure")
 
         # --- Gemini fallback ---
+        t1 = time.time()
         try:
             self._ensure_gemini()
             from google.generativeai.types import GenerationConfig
             resp = _genai_model.generate_content(
                 prompt,
-                generation_config=GenerationConfig(max_output_tokens=4096),
-                request_options={"timeout": 120},
+                generation_config=GenerationConfig(
+                    max_output_tokens=max_tokens,
+                    response_mime_type="application/json",
+                    temperature=0.2,
+                ),
+                request_options={"timeout": 60},
             )
+            logger.info(f"[TIMING] Gemini fallback call took {time.time() - t1:.1f}s")
             return resp
         except Exception as e:
-            logger.exception("Gemini fallback also failed")
+            logger.exception(f"Gemini fallback also failed after {time.time() - t1:.1f}s")
             raise RuntimeError(f"Both NVIDIA and Gemini failed: {e}")
+
+    @staticmethod
+    def _extract_text(response):
+        """Extract generated text from either OpenAI-compatible or Gemini responses."""
+        choices = getattr(response, "choices", None)
+        if choices:
+            content = getattr(choices[0].message, "content", None)
+            if isinstance(content, str) and content.strip():
+                return content
+
+        text = getattr(response, "text", None)
+        if isinstance(text, str) and text.strip():
+            return text
+
+        raise ValueError("Model response did not contain generated text")
 
     def _log(self, agent: str, action: str):
         timestamp = datetime.datetime.now().strftime("%H:%M:%S")
@@ -187,6 +236,53 @@ class AgentWorkflow:
         except Exception as e:
             logger.error(f"Error fetching YouTube videos: {e}")
             return []
+
+    def _strip_resources_for_critic(self, modules: List[dict]) -> List[dict]:
+        """
+        The Critic's job is to validate module ordering, prerequisites and
+        logical flow — not to re-review every YouTube URL/duration/reason.
+        Sending it the full resource lists (5 modules x ~3 enriched videos
+        each) was the main driver of both the truncation bug and the
+        request timeout: a much bigger prompt in, and the model has to
+        echo most of it back out. Strip resources down to nothing here;
+        _merge_critic_output_with_resources reattaches the real ones after.
+        """
+        light = []
+        for m in modules:
+            if not isinstance(m, dict):
+                continue
+            light.append({
+                "module_name": m.get("module_name") or m.get("title"),
+                "description": m.get("description", ""),
+                "skills_covered": m.get("skills_covered", []),
+                "why_needed": m.get("why_needed", ""),
+                "estimated_time": m.get("estimated_time", ""),
+            })
+        return light
+
+    def _merge_critic_output_with_resources(self, critic_modules: List[dict], curated_data: List[dict]) -> List[dict]:
+        """
+        Reattach each module's real (enriched) resources — stripped out
+        before the Critic call — by matching on module_name against the
+        pre-Critic curated_data. Preserves whatever ordering/edits the
+        Critic made to the light module list.
+        """
+        by_name = {}
+        for m in curated_data:
+            if isinstance(m, dict):
+                name = m.get("module_name") or m.get("title")
+                if name:
+                    by_name[name] = m
+
+        merged = []
+        for cm in critic_modules:
+            if not isinstance(cm, dict):
+                continue
+            name = cm.get("module_name") or cm.get("title")
+            original = by_name.get(name)
+            resources = original.get("resources", []) if original else []
+            merged.append({**cm, "resources": resources})
+        return merged
 
     def _validate_module_list(self, data, step_name):
         """Ensure data is a list of dicts with required keys."""
@@ -236,17 +332,36 @@ class AgentWorkflow:
         """
         Replace ALL dummy/LLM-generated links with real YouTube videos.
         Fetches high-quality videos for every module.
+
+        Runs the per-module YouTube/Serper lookups concurrently via a
+        thread pool instead of a sequential for-loop, since
+        _fetch_real_youtube_videos is a blocking/sync network call.
+        This is the main latency win: 5 sequential lookups (~2-3 min)
+        collapse to roughly the time of the single slowest lookup.
         """
         if not self.youtube_service:
             logger.warning("YouTube service not configured - keeping LLM-generated links")
             return modules
 
-        enriched_modules = []
+        def _determine_video_count(resources):
+            video_resources = [r for r in resources if r.get("type", "").lower() == "video"]
+            if preferred_style == "Video":
+                # User prefers videos - fetch more
+                return max(3, len(video_resources))
+            elif video_resources:
+                # LLM suggested videos - respect the count
+                return len(video_resources)
+            else:
+                # No videos suggested but we can add some anyway
+                return 2
 
-        for idx, module in enumerate(modules):
+        def process_one(idx, module):
             if not isinstance(module, dict):
-                logger.warning(f"_enrich_resources_with_real_links: unexpected module type {type(module)} at index {idx}; skipping.")
-                continue
+                logger.warning(
+                    f"_enrich_resources_with_real_links: unexpected module type {type(module)} at index {idx}; skipping."
+                )
+                return idx, module
+
             module_name = module.get("module_name", "")
             skills = module.get("skills_covered", [])
             resources = module.get("resources", [])
@@ -257,16 +372,7 @@ class AgentWorkflow:
             video_resources = [r for r in resources if r.get("type", "").lower() == "video"]
             other_resources = [r for r in resources if r.get("type", "").lower() != "video"]
 
-            # Determine how many videos to fetch
-            if preferred_style == "Video":
-                # User prefers videos - fetch more
-                video_count = max(3, len(video_resources))
-            elif video_resources:
-                # LLM suggested videos - respect the count
-                video_count = len(video_resources)
-            else:
-                # No videos suggested but we can add some anyway
-                video_count = 2
+            video_count = _determine_video_count(resources)
 
             # ALWAYS fetch real YouTube videos for each module
             real_videos = self._fetch_real_youtube_videos(
@@ -285,10 +391,23 @@ class AgentWorkflow:
                 new_resources = resources
 
             enriched_module = {**module, "resources": new_resources}
-            enriched_modules.append(enriched_module)
+            return idx, enriched_module
 
-        return enriched_modules
+        enriched_modules: List[Optional[dict]] = [None] * len(modules)
+        max_workers = min(8, max(1, len(modules)))
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [executor.submit(process_one, idx, module) for idx, module in enumerate(modules)]
+            for future in as_completed(futures):
+                idx, result = future.result()
+                enriched_modules[idx] = result
 
+        # Filter out any None slots defensively (shouldn't happen, but keeps
+        # this function's output contract identical to the old version).
+        return [m for m in enriched_modules if m is not None]
+
+    # ------------------------------------------------------------------
+    # EXISTING FLOW: manual UserProfile -> Market Analyst -> Architect -> ...
+    # ------------------------------------------------------------------
     async def generate_learning_path(self, profile: UserProfile,
                                      completed_module_ids: Optional[List[int]] = None) -> RoadmapResponse:
 
@@ -296,20 +415,18 @@ class AgentWorkflow:
         if completed_module_ids:
             progress_note = f"\n\nNOTE: The learner has completed modules with ids: {completed_module_ids}. When creating the updated path, skip or adapt content for those completed modules."
 
-        def _extract_text(response):
-            """Extract text from OpenAI-compatible response."""
-            try:
-                return response.choices[0].message.content
-            except Exception:
-                return str(response)
+        pipeline_start = time.time()
 
         # --- STEP 1: MARKET ANALYST AGENT ---
+        step_t0 = time.time()
         self._log("Market Analyst", f"Scanning job boards for '{profile.target_role}'...")
         market_response = self._call_model(MARKET_ANALYST_PROMPT.format(target_role=profile.target_role))
-        market_data = self._clean_json(_extract_text(market_response))
+        market_data = self._clean_json(self._extract_text(market_response))
         self._log("Market Analyst", f"Identified {len(market_data)} critical skills.")
+        logger.info(f"[TIMING] Market Analyst step total: {time.time() - step_t0:.1f}s")
 
         # --- STEP 2: ARCHITECT AGENT ---
+        step_t0 = time.time()
         self._log("Architect", "Designing curriculum structure based on gap analysis...")
         architect_prompt = ARCHITECT_PROMPT.format(
             current_skills=profile.current_skills,
@@ -317,11 +434,13 @@ class AgentWorkflow:
             market_trends=json.dumps(market_data)
         ) + progress_note
         architect_response = self._call_model(architect_prompt)
-        structure_data = self._clean_json(_extract_text(architect_response))
+        structure_data = self._clean_json(self._extract_text(architect_response))
         structure_data = self._validate_module_list(structure_data, "Architect")
         self._log("Architect", f"Created {len(structure_data)} modules.")
+        logger.info(f"[TIMING] Architect step total: {time.time() - step_t0:.1f}s")
 
         # --- STEP 3: CURATOR AGENT (with LLM for structure) ---
+        step_t0 = time.time()
         self._log("Curator", f"Sourcing {profile.preferred_style} resources for modules...")
 
         # Still use LLM to generate resource structure, but we'll replace video links
@@ -330,16 +449,34 @@ class AgentWorkflow:
             modules=json.dumps(structure_data)
         )
         curator_prompt = curator_prompt + progress_note
-        curator_response = self._call_model(curator_prompt)
-        curated_data = self._clean_json(_extract_text(curator_response))
+        # Explicit count constraint, independent of whatever CURATOR_PROMPT
+        # itself says — models were non-compliant here (returning 1 module
+        # instead of N) even before the token-budget fix below, so this is
+        # a belt-and-suspenders addition, not a replacement for it.
+        curator_prompt += (
+            f"\n\nIMPORTANT: Your response MUST contain exactly "
+            f"{len(structure_data)} module objects — one for every module "
+            f"listed in the input. Do not omit, merge, or drop any module."
+        )
+        # Curator has to emit a full JSON structure for every module,
+        # including resource-stub objects — genuinely large output. Left at
+        # the 4096 default this was truncating exactly like the old Critic
+        # bug: _clean_json grabs the first complete module, gets wrapped
+        # into a 1-item list, length-mismatch fallback kicks in and uses
+        # bare Architect structure (which has NO resources field at all).
+        # That's the direct cause of modules showing 0 resources.
+        curator_response = self._call_model(curator_prompt, max_tokens=8192)
+        curated_data = self._clean_json(self._extract_text(curator_response))
         curated_data = self._validate_module_list(curated_data, "Curator")
 
         # Fallback to architect structure if curator output is empty or length mismatch
         if not curated_data or len(curated_data) != len(structure_data):
             self._log("Curator", f"Curator output length mismatch (got {len(curated_data)}, expected {len(structure_data)}), falling back to architect structure.")
             curated_data = structure_data
+        logger.info(f"[TIMING] Curator LLM call step total: {time.time() - step_t0:.1f}s")
 
-        # --- NEW: ALWAYS enrich with real YouTube videos for ALL modules ---
+        # --- ALWAYS enrich with real YouTube videos for ALL modules ---
+        step_t0 = time.time()
         self._log("Curator", "Fetching real YouTube videos from YouTube API for all modules...")
         curated_data = self._enrich_resources_with_real_links(
             modules=curated_data,
@@ -347,18 +484,45 @@ class AgentWorkflow:
             preferred_style=profile.preferred_style
         )
         self._log("Curator", "Real video links integrated successfully for all modules.")
+        logger.info(f"[TIMING] YouTube enrichment step total: {time.time() - step_t0:.1f}s")
 
         # --- STEP 4: CRITIC AGENT ---
+        step_t0 = time.time()
         self._log("Critic", "Validating logical flow and prerequisites...")
-        critic_prompt = CRITIC_PROMPT.format(curated_path=json.dumps(curated_data)) + progress_note
-        critic_response = self._call_model(critic_prompt)
-        final_roadmap = self._clean_json(_extract_text(critic_response))
-        final_roadmap = self._validate_module_list(final_roadmap, "Critic")
-        # Fallback to curated_data if critic fails to produce valid JSON
-        if not isinstance(final_roadmap, list) or len(final_roadmap) == 0:
-            self._log("Critic", "Critic returned invalid JSON, falling back to curated data.")
+        # Strip resources before sending to the Critic — it only needs to
+        # judge ordering/prerequisites, not re-review every video URL.
+        # This keeps the prompt AND required output small, which is what
+        # was causing both the truncation (silent 1-module bug) and the
+        # NVIDIA request timeout you just hit.
+        light_modules = self._strip_resources_for_critic(curated_data)
+        critic_prompt = CRITIC_PROMPT.format(curated_path=json.dumps(light_modules)) + progress_note
+        # Critic was still returning only 1 module even after resources
+        # were stripped from its payload (so this wasn't a token-budget
+        # issue) — add the same explicit count constraint as Curator.
+        critic_prompt += (
+            f"\n\nIMPORTANT: Your response MUST contain exactly "
+            f"{len(light_modules)} module objects — one for every module "
+            f"listed above, in the same set. Do not omit, merge, or drop "
+            f"any module."
+        )
+        critic_response = self._call_model(critic_prompt, max_tokens=4096)
+        critic_modules = self._clean_json(self._extract_text(critic_response))
+        critic_modules = self._validate_module_list(critic_modules, "Critic")
+
+        if not isinstance(critic_modules, list) or len(critic_modules) != len(curated_data):
+            self._log(
+                "Critic",
+                f"Critic output invalid or length mismatch (got "
+                f"{len(critic_modules) if isinstance(critic_modules, list) else 'N/A'}, "
+                f"expected {len(curated_data)}), falling back to curated data."
+            )
             final_roadmap = curated_data
+        else:
+            final_roadmap = self._merge_critic_output_with_resources(critic_modules, curated_data)
+        logger.info(f"[TIMING] Critic step total: {time.time() - step_t0:.1f}s")
+
         self._log("System", "Roadmap generation complete.")
+        logger.info(f"[TIMING] Full pipeline total: {time.time() - pipeline_start:.1f}s")
 
         normalized_roadmap = self._normalize_roadmap(final_roadmap)
 
@@ -370,7 +534,8 @@ class AgentWorkflow:
         return RoadmapResponse(
             market_analysis=market_data,
             roadmap=normalized_roadmap,
-            agent_logs=self.logs
+            agent_logs=self.logs,
+            roadmap_id=self._current_roadmap_id,
         )
 
     def generate_learning_path_sync(self, profile: UserProfile,
@@ -436,6 +601,255 @@ class AgentWorkflow:
                 agent_name=log.agent_name,
                 action=log.action,
                 timestamp=log.timestamp
+            )
+            self.db.add(log_row)
+        self.db.commit()
+
+        self._current_roadmap_id = roadmap_row.id
+        return {"roadmap_id": roadmap_row.id}
+
+    # ------------------------------------------------------------------
+    # NEW FLOW: Resume + Job Description -> Gap Analyst -> Architect -> ...
+    # ------------------------------------------------------------------
+    async def generate_roadmap_from_gap_analysis(
+        self,
+        name: str,
+        target_role: str,
+        preferred_style: str,
+        resume_text: str,
+        jd_text: str,
+        jd_source_url: Optional[str] = None,
+        completed_module_ids: Optional[List[int]] = None,
+    ) -> RoadmapResponse:
+        """
+        Resume/JD-driven variant of generate_learning_path. Steps 2-4
+        (Curator -> YouTube enrichment -> Critic) are identical to the
+        manual flow; only skill-gap discovery (Gap Analyst) and curriculum
+        design (Architect, gap-driven prompt) differ.
+        """
+
+        progress_note = ""
+        if completed_module_ids:
+            progress_note = (
+                f"\n\nNOTE: The learner has completed modules with ids: "
+                f"{completed_module_ids}. Skip or adapt content for those."
+            )
+
+        pipeline_start = time.time()
+
+        # --- STEP 0: GAP ANALYST AGENT ---
+        step_t0 = time.time()
+        self._log("Gap Analyst", "Comparing resume against job description...")
+        gap_prompt = GAP_ANALYST_PROMPT.format(
+            resume_text=resume_text,
+            target_role=target_role,
+            jd_text=jd_text,
+        )
+        gap_response = self._call_model(gap_prompt, max_tokens=8192)
+        gap_data = self._clean_json(self._extract_text(gap_response))
+        if not isinstance(gap_data, dict):
+            gap_data = {}
+        gap_data.setdefault("matched_skills", [])
+        gap_data.setdefault("gaps", [])
+        try:
+            gap_analysis = GapAnalysis(**gap_data)
+        except Exception as e:
+            logger.warning(f"Gap Analyst output failed validation, using empty gap analysis: {e}")
+            gap_analysis = GapAnalysis()
+        self._log(
+            "Gap Analyst",
+            f"Found {len(gap_analysis.matched_skills)} matched skills and "
+            f"{len(gap_analysis.gaps)} gaps."
+        )
+        logger.info(f"[TIMING] Gap Analyst step total: {time.time() - step_t0:.1f}s")
+
+        # --- STEP 1: ARCHITECT AGENT (gap-driven) ---
+        step_t0 = time.time()
+        self._log("Architect", "Designing curriculum to close identified gaps...")
+        architect_prompt = ARCHITECT_FROM_GAP_PROMPT.format(
+            target_role=target_role,
+            matched_skills=json.dumps(gap_analysis.matched_skills),
+            gaps=json.dumps([g.dict() for g in gap_analysis.gaps]),
+        ) + progress_note
+        architect_response = self._call_model(architect_prompt, max_tokens=8192)
+        structure_data = self._clean_json(self._extract_text(architect_response))
+        structure_data = self._validate_module_list(structure_data, "Architect")
+        self._log("Architect", f"Created {len(structure_data)} modules.")
+        logger.info(f"[TIMING] Architect step total: {time.time() - step_t0:.1f}s")
+
+        # --- STEP 2: CURATOR AGENT (same as manual flow) ---
+        step_t0 = time.time()
+        self._log("Curator", f"Sourcing {preferred_style} resources for modules...")
+        curator_prompt = CURATOR_PROMPT.format(
+            preferred_style=preferred_style,
+            modules=json.dumps(structure_data),
+        ) + progress_note
+        curator_prompt += (
+            f"\n\nIMPORTANT: Your response MUST contain exactly "
+            f"{len(structure_data)} module objects — one for every module "
+            f"listed in the input. Do not omit, merge, or drop any module."
+        )
+        curator_response = self._call_model(curator_prompt, max_tokens=8192)
+        curated_data = self._clean_json(self._extract_text(curator_response))
+        curated_data = self._validate_module_list(curated_data, "Curator")
+
+        if not curated_data or len(curated_data) != len(structure_data):
+            self._log("Curator", f"Curator output length mismatch (got {len(curated_data)}, expected {len(structure_data)}), falling back to architect structure.")
+            curated_data = structure_data
+        logger.info(f"[TIMING] Curator LLM call step total: {time.time() - step_t0:.1f}s")
+
+        # --- ALWAYS enrich with real YouTube videos for ALL modules ---
+        step_t0 = time.time()
+        self._log("Curator", "Fetching real YouTube videos from YouTube API for all modules...")
+        curated_data = self._enrich_resources_with_real_links(
+            modules=curated_data,
+            target_role=target_role,
+            preferred_style=preferred_style,
+        )
+        self._log("Curator", "Real video links integrated successfully for all modules.")
+        logger.info(f"[TIMING] YouTube enrichment step total: {time.time() - step_t0:.1f}s")
+
+        # --- STEP 3: CRITIC AGENT (same as manual flow) ---
+        step_t0 = time.time()
+        self._log("Critic", "Validating logical flow and prerequisites...")
+        light_modules = self._strip_resources_for_critic(curated_data)
+        critic_prompt = CRITIC_PROMPT.format(curated_path=json.dumps(light_modules)) + progress_note
+        critic_prompt += (
+            f"\n\nIMPORTANT: Your response MUST contain exactly "
+            f"{len(light_modules)} module objects — one for every module "
+            f"listed above, in the same set. Do not omit, merge, or drop "
+            f"any module."
+        )
+        critic_response = self._call_model(critic_prompt, max_tokens=4096)
+        critic_modules = self._clean_json(self._extract_text(critic_response))
+        critic_modules = self._validate_module_list(critic_modules, "Critic")
+
+        if not isinstance(critic_modules, list) or len(critic_modules) != len(curated_data):
+            self._log(
+                "Critic",
+                f"Critic output invalid or length mismatch (got "
+                f"{len(critic_modules) if isinstance(critic_modules, list) else 'N/A'}, "
+                f"expected {len(curated_data)}), falling back to curated data."
+            )
+            final_roadmap = curated_data
+        else:
+            final_roadmap = self._merge_critic_output_with_resources(critic_modules, curated_data)
+        logger.info(f"[TIMING] Critic step total: {time.time() - step_t0:.1f}s")
+
+        self._log("System", "Roadmap generation complete.")
+        logger.info(f"[TIMING] Full pipeline total: {time.time() - pipeline_start:.1f}s")
+
+        normalized_roadmap = self._normalize_roadmap(final_roadmap)
+
+        if self.db and db_models:
+            self._save_gap_roadmap_to_db(
+                name=name,
+                target_role=target_role,
+                preferred_style=preferred_style,
+                resume_text=resume_text,
+                jd_text=jd_text,
+                jd_source_url=jd_source_url,
+                gap_analysis=gap_analysis,
+                roadmap=normalized_roadmap,
+            )
+
+        # Also surface gaps in the market_analysis field (shape-compatible
+        # with MarketTrend) so any existing UI reading that field still
+        # shows something meaningful for gap-based roadmaps.
+        market_analysis_view = [
+            {"skill": g.skill, "demand_level": g.importance, "growth_metric": g.status}
+            for g in gap_analysis.gaps
+        ]
+
+        return RoadmapResponse(
+            market_analysis=market_analysis_view,
+            roadmap=normalized_roadmap,
+            agent_logs=self.logs,
+            gap_analysis=gap_analysis,
+            roadmap_id=self._current_roadmap_id,
+        )
+
+    def generate_roadmap_from_gap_analysis_sync(self, *args, **kwargs) -> dict:
+        """Synchronous wrapper, mirrors generate_learning_path_sync."""
+        import asyncio
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        result: RoadmapResponse = loop.run_until_complete(
+            self.generate_roadmap_from_gap_analysis(*args, **kwargs)
+        )
+        roadmap_id = getattr(self, "_current_roadmap_id", None)
+        return {"roadmap_id": roadmap_id, "conversation_id": roadmap_id, "result": result}
+
+    def _save_gap_roadmap_to_db(
+        self,
+        name: str,
+        target_role: str,
+        preferred_style: str,
+        resume_text: str,
+        jd_text: str,
+        jd_source_url: Optional[str],
+        gap_analysis: GapAnalysis,
+        roadmap: list,
+    ):
+        """Persist a resume/JD-driven roadmap to the database."""
+        if not self.db or not db_models:
+            return {}
+
+        user = db_models.User(name=name)
+        self.db.add(user)
+        self.db.commit()
+        self.db.refresh(user)
+
+        roadmap_row = db_models.Roadmap(
+            user_id=user.id,
+            target_role=target_role,
+            market_analysis=json.dumps([g.dict() for g in gap_analysis.gaps]),
+            profile=json.dumps({
+                "name": name,
+                "target_role": target_role,
+                "preferred_style": preferred_style,
+            }),
+            resume_text=resume_text,
+            jd_text=jd_text,
+            jd_source_url=jd_source_url,
+            gap_analysis=gap_analysis.json(),
+        )
+        self.db.add(roadmap_row)
+        self.db.commit()
+        self.db.refresh(roadmap_row)
+
+        for m in roadmap:
+            module_row = db_models.Module(
+                roadmap_id=roadmap_row.id,
+                module_index=m.get("id", 0),
+                module_name=m.get("module_name", ""),
+                description=m.get("description", ""),
+                skills_covered=json.dumps(m.get("skills_covered", [])),
+                why_needed=m.get("why_needed", ""),
+                estimated_time=m.get("estimated_time", ""),
+            )
+            self.db.add(module_row)
+            self.db.commit()
+            self.db.refresh(module_row)
+
+            for r in m.get("resources", []):
+                resource_row = db_models.Resource(
+                    module_id=module_row.id,
+                    title=r.get("title", ""),
+                    url=r.get("url", ""),
+                    type=r.get("type", "Article"),
+                    duration=r.get("duration", ""),
+                    reason=r.get("reason", ""),
+                )
+                self.db.add(resource_row)
+            self.db.commit()
+
+        for log in self.logs:
+            log_row = db_models.AgentLog(
+                roadmap_id=roadmap_row.id,
+                agent_name=log.agent_name,
+                action=log.action,
+                timestamp=log.timestamp,
             )
             self.db.add(log_row)
         self.db.commit()
@@ -571,7 +985,7 @@ class AgentWorkflow:
             candidate = self._extract_json_substring(text_response)
 
         if not candidate:
-            print("Failed to parse JSON: no JSON-like substring found in response")
+            logger.warning("Failed to parse model response: no JSON-like substring found")
             return []
 
         try:
@@ -591,5 +1005,5 @@ class AgentWorkflow:
                     return []
                 except json.JSONDecodeError:
                     pass
-            print(f"Failed to parse JSON: {candidate[:300]}")
+            logger.warning("Failed to parse model JSON response: %s", e)
             return []
